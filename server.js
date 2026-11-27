@@ -30,6 +30,18 @@ db.getConnection((err, connection) => {
   connection.release();
 });
 
+const isLowStockQuantity = (qty) => Number(qty || 0) <= 50;
+
+const isPendingAdminStatus = (st) => {
+  const s = (st || '').trim().toLowerCase();
+  return s.startsWith('pending admin') || s.startsWith('pending audit');
+};
+
+const isDeclinedOrderStatus = (st) => {
+  const s = (st || '').trim().toLowerCase();
+  return s.startsWith('declined') || s.startsWith('not approved');
+};
+
 app.get('/api/inventory', (req, res) => {
   const { category } = req.query;
   let query = 'SELECT * FROM appliances WHERE 1=1';
@@ -47,20 +59,20 @@ app.get('/api/inventory', (req, res) => {
 });
 
 app.post('/api/inventory', (req, res) => {
-  const { 
-    name, category, brand, size, design, surface, texture, class_type, class: classVal, special_specs, quantity, price 
+  const {
+    name, category, brand, size, design, surface, texture, class_type, class: classVal, special_specs, quantity, price
   } = req.body;
 
   const resolvedClass = class_type || classVal || '';
 
   const query = `
-    INSERT INTO appliances 
-    (name, category, brand, size, design, surface, texture, class, special_specs, quantity, price) 
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO appliances
+    (name, category, brand, size, design, surface, texture, class, special_specs, quantity, price)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `;
 
   db.query(query, [
-    name, category || 'Furniture', brand || '', size || '', design || '', 
+    name, category || 'Furniture', brand || '', size || '', design || '',
     surface || '', texture || '', resolvedClass, special_specs || '', quantity, price
   ], (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
@@ -70,15 +82,15 @@ app.post('/api/inventory', (req, res) => {
 
 app.put('/api/inventory/:id', (req, res) => {
   const { id } = req.params;
-  const { 
-    name, category, brand, size, design, surface, texture, class_type, class: classVal, special_specs, quantity, price 
+  const {
+    name, category, brand, size, design, surface, texture, class_type, class: classVal, special_specs, quantity, price
   } = req.body;
 
   const resolvedClass = class_type || classVal || '';
 
   const query = `
-    UPDATE appliances SET 
-    name=?, category=?, brand=?, size=?, design=?, surface=?, texture=?, class=?, special_specs=?, quantity=?, price=? 
+    UPDATE appliances SET
+    name=?, category=?, brand=?, size=?, design=?, surface=?, texture=?, class=?, special_specs=?, quantity=?, price=?
     WHERE id=?
   `;
 
@@ -165,7 +177,7 @@ app.post('/api/purchase', (req, res) => {
 
   db.query('SELECT * FROM appliances WHERE id = ?', [appliance_id], (err, results) => {
     if (err || results.length === 0) return res.status(404).json({ error: 'Product not found' });
-    
+
     const product = results[0];
     if (product.quantity < quantity) {
       return res.status(400).json({ error: 'Not enough stock available!' });
@@ -187,57 +199,145 @@ app.post('/api/purchase', (req, res) => {
 });
 
 app.post('/api/orders', (req, res) => {
-  const { appliance_id, appliance_name, quantity, total_price, created_by } = req.body;
-  const query = 'INSERT INTO orders (appliance_id, appliance_name, quantity, received_quantity, total_price, status, created_by) VALUES (?, ?, ?, 0, ?, ?, ?)';
-  db.query(query, [appliance_id, appliance_name, quantity, total_price, 'Pending Restock', created_by || 'Admin'], (err, result) => {
-    if (err) return res.status(500).json({ error: err.message });
-    res.json({ message: 'Restock request sent to warehouse successfully', orderId: result.insertId });
-  });
+  const { appliance_id, appliance_name, quantity, total_price, created_by, role, status } = req.body;
+
+  const checkUserRoleAndCreate = () => {
+    const createWithResolvedRole = (resolvedRole) => {
+      const roleLower = String(resolvedRole || '').trim().toLowerCase();
+      const isAuditRequest =
+        roleLower === 'audit' ||
+        isPendingAdminStatus(status) ||
+        (created_by && created_by.toLowerCase().includes('audit'));
+
+      const insertOrder = (resolvedStatus) => {
+        const query =
+          'INSERT INTO orders (appliance_id, appliance_name, quantity, received_quantity, total_price, status, created_by) VALUES (?, ?, ?, 0, ?, ?, ?)';
+        db.query(
+          query,
+          [appliance_id, appliance_name, quantity, total_price, resolvedStatus, created_by || 'Admin'],
+          (err, result) => {
+            if (err) {
+              console.error('Insert order error:', err);
+              return res.status(500).json({ error: err.message });
+            }
+            res.json({ message: 'Restock request created successfully', orderId: result.insertId, status: resolvedStatus });
+          }
+        );
+      };
+
+      if (isAuditRequest) {
+        if (appliance_id) {
+          db.query('SELECT quantity FROM appliances WHERE id = ?', [appliance_id], (err, rows) => {
+            if (err) return res.status(500).json({ error: err.message });
+            if (rows.length > 0 && !isLowStockQuantity(rows[0].quantity)) {
+              return res.status(400).json({ error: 'Audit restock requests are only allowed for low stock items.' });
+            }
+            insertOrder('Pending Admin Approval');
+          });
+        } else {
+          insertOrder('Pending Admin Approval');
+        }
+      } else {
+        const requestedStatus = isPendingAdminStatus(status) ? 'Pending Restock' : (status || 'Pending Restock');
+        insertOrder(requestedStatus);
+      }
+    };
+
+    if (role) {
+      return createWithResolvedRole(role);
+    }
+    if (created_by) {
+      db.query('SELECT role FROM users WHERE username = ? LIMIT 1', [created_by], (uErr, uRows) => {
+        if (!uErr && uRows && uRows.length > 0) {
+          return createWithResolvedRole(uRows[0].role);
+        }
+        return createWithResolvedRole('');
+      });
+    } else {
+      return createWithResolvedRole('');
+    }
+  };
+
+  checkUserRoleAndCreate();
 });
 
-// Update order status and track which user performed the step
 app.put('/api/orders/:id/status', (req, res) => {
   const { id } = req.params;
-  const { status, received_quantity, actual_quantity, username } = req.body;
-  
-  const finalReceivedQty = received_quantity !== undefined ? received_quantity : actual_quantity;
+  const { status, received_quantity, actual_quantity, username, stock_quantity } = req.body;
 
-  let updateQuery = 'UPDATE orders SET status = ?';
-  let queryParams = [status];
+  db.query('SELECT * FROM orders WHERE id = ?', [id], (findErr, orderRows) => {
+    if (findErr) return res.status(500).json({ error: findErr.message });
+    if (!orderRows || orderRows.length === 0) {
+      return res.status(404).json({ error: 'Order not found' });
+    }
 
-  if (finalReceivedQty !== undefined) {
-    updateQuery += ', received_quantity = ?';
-    queryParams.push(finalReceivedQty);
-  }
+    const existingOrder = orderRows[0];
+    const currentStatus = existingOrder.status || '';
+    const nextStatusLower = (status || '').trim().toLowerCase();
 
-  // Track who performed the action based on status
-  if (status === 'Restock Received by Warehouse' && username) {
-    updateQuery += ', received_by_wh = ?';
-    queryParams.push(username);
-  } else if (status === 'Shipping' && username) {
-    updateQuery += ', shipped_by = ?';
-    queryParams.push(username);
-  } else if (status === 'Received by Admin' && username) {
-    updateQuery += ', received_by_admin_user = ?';
-    queryParams.push(username);
-  }
-  
-  updateQuery += ' WHERE id = ?';
-  queryParams.push(id);
-
-  db.query(updateQuery, queryParams, (err) => {
-    if (err) return res.status(500).json({ error: err.message });
-
-    if (status === 'Received by Admin') {
-      const qtyToAdd = finalReceivedQty !== undefined ? Number(finalReceivedQty) : 0;
-      db.query('SELECT appliance_id FROM orders WHERE id = ?', [id], (orderErr, orderResults) => {
-        if (!orderErr && orderResults.length > 0) {
-          const { appliance_id } = orderResults[0];
-          db.query('UPDATE appliances SET quantity = quantity + ? WHERE id = ?', [qtyToAdd, appliance_id]);
-        }
+    if (
+      isPendingAdminStatus(currentStatus) &&
+      nextStatusLower !== 'pending restock' &&
+      nextStatusLower !== 'approved by admin' &&
+      nextStatusLower !== 'declined by admin' &&
+      nextStatusLower !== 'not approved by admin'
+    ) {
+      return res.status(400).json({
+        error: 'Audit restock request requires Admin approval before going to Warehouse.'
       });
     }
-    res.json({ message: 'Order status updated successfully' });
+
+    if (isDeclinedOrderStatus(currentStatus)) {
+      return res.status(400).json({
+        error: 'This restock request was declined by Admin.'
+      });
+    }
+
+    const finalReceivedQty = received_quantity !== undefined ? received_quantity : actual_quantity;
+
+    let updateQuery = 'UPDATE orders SET status = ?';
+    let queryParams = [status];
+
+    if (finalReceivedQty !== undefined) {
+      updateQuery += ', received_quantity = ?';
+      queryParams.push(finalReceivedQty);
+    }
+
+    if (status === 'Restock Received by Warehouse' && username) {
+      updateQuery += ', received_by_wh = ?';
+      queryParams.push(username);
+    } else if (status === 'Shipping' && username) {
+      updateQuery += ', shipped_by = ?';
+      queryParams.push(username);
+    } else if (status === 'Received by Admin' && username) {
+      updateQuery += ', received_by_admin_user = ?';
+      queryParams.push(username);
+    }
+
+    updateQuery += ' WHERE id = ?';
+    queryParams.push(id);
+
+    db.query(updateQuery, queryParams, (err) => {
+      if (err) return res.status(500).json({ error: err.message });
+
+      if (stock_quantity !== undefined && Number(stock_quantity) > 0) {
+        db.query('SELECT appliance_id FROM orders WHERE id = ?', [id], (orderErr, orderResults) => {
+          if (!orderErr && orderResults.length > 0) {
+            const { appliance_id } = orderResults[0];
+            db.query('UPDATE appliances SET quantity = quantity + ? WHERE id = ?', [Number(stock_quantity), appliance_id]);
+          }
+        });
+      } else if (status === 'Received by Admin') {
+        const qtyToAdd = finalReceivedQty !== undefined ? Number(finalReceivedQty) : 0;
+        db.query('SELECT appliance_id FROM orders WHERE id = ?', [id], (orderErr, orderResults) => {
+          if (!orderErr && orderResults.length > 0) {
+            const { appliance_id } = orderResults[0];
+            db.query('UPDATE appliances SET quantity = quantity + ? WHERE id = ?', [qtyToAdd, appliance_id]);
+          }
+        });
+      }
+      res.json({ message: 'Order status updated successfully' });
+    });
   });
 });
 
@@ -254,6 +354,23 @@ app.post('/api/incidents', (req, res) => {
   db.query(query, [title, description, reported_by || 'User', 'Open'], (err, result) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json({ message: 'Incident reported successfully', id: result.insertId });
+  });
+});
+
+app.post('/api/audit-reports', (req, res) => {
+  const { product_name, anomaly_type, reference_id, description, reported_by } = req.body;
+  if (!product_name || !description) {
+    return res.status(400).json({ error: 'Product and anomaly details are required' });
+  }
+
+  const refSuffix = reference_id ? ` [Ref: ${reference_id}]` : '';
+  const formattedDescription = `[AUDIT ANOMALY - ${anomaly_type || 'Restock Discrepancy'}]${refSuffix} ${description}`;
+  const reporterLabel = reported_by ? `${reported_by} (Audit)` : 'Audit';
+
+  const query = 'INSERT INTO incident_reports (title, description, reported_by, status) VALUES (?, ?, ?, ?)';
+  db.query(query, [product_name, formattedDescription, reporterLabel, 'Pending Admin Review'], (err, result) => {
+    if (err) return res.status(500).json({ error: err.message });
+    res.json({ message: 'Audit anomaly report sent to Admin for review', id: result.insertId });
   });
 });
 

@@ -24,18 +24,33 @@ function App() {
   const [systemUsers, setSystemUsers] = useState([]);
   const [search, setSearch] = useState('');
 
+  const [lastSeenPurchaseId, setLastSeenPurchaseId] = useState(0);
+
   const [selectedMainCategory, setSelectedMainCategory] = useState('All');
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [showIncidentModal, setShowIncidentModal] = useState(false);
+  const [showAuditReportModal, setShowAuditReportModal] = useState(false);
   const [showRestockConfirmModal, setShowRestockConfirmModal] = useState(false);
   const [showSaleConfirmModal, setShowSaleConfirmModal] = useState(false);
   const [isSubmittingRestock, setIsSubmittingRestock] = useState(false);
   const [isSubmittingSale, setIsSubmittingSale] = useState(false);
 
   const [incidentForm, setIncidentForm] = useState({ category: 'Furniture', product_name: '', description: '' });
+  const [auditReportForm, setAuditReportForm] = useState({
+    anomaly_type: 'Restock Quantity Discrepancy',
+    product_name: '',
+    reference_id: '',
+    description: ''
+  });
 
   const categoriesList = ['Furniture', 'Storage and Organizer', 'Appliance'];
+  const anomalyTypesList = [
+    'Restock Quantity Discrepancy',
+    'Shipping / Audit Trail Anomaly',
+    'Stock vs. Record Mismatch',
+    'Damaged / Missing Units'
+  ];
 
   const [productForm, setProductForm] = useState({
     name: '',
@@ -55,6 +70,56 @@ function App() {
   const [editSizeUnit, setEditSizeUnit] = useState('cm');
 
   const syncChannelRef = useRef(null);
+
+  const getPurchaseStorageKey = useCallback(
+    (user = username, role = userRole) =>
+      `emerald_last_seen_purchase_${(user || 'guest').toLowerCase()}_${(role || 'default').toLowerCase()}`,
+    [username, userRole]
+  );
+
+  useEffect(() => {
+    if (!isLoggedIn || !username) {
+      setLastSeenPurchaseId(0);
+      return;
+    }
+    const saved = localStorage.getItem(getPurchaseStorageKey(username, userRole));
+    setLastSeenPurchaseId(saved ? Number(saved) || 0 : 0);
+  }, [isLoggedIn, username, userRole, getPurchaseStorageKey]);
+
+  const latestPurchaseId = purchases.reduce(
+    (maxId, p) => Math.max(maxId, Number(p.id || 0)),
+    0
+  );
+
+  useEffect(() => {
+    if (!isLoggedIn || activeTab !== 'history') return;
+    if (latestPurchaseId > lastSeenPurchaseId) {
+      setLastSeenPurchaseId(latestPurchaseId);
+      if (username) {
+        localStorage.setItem(getPurchaseStorageKey(username, userRole), String(latestPurchaseId));
+      }
+    }
+  }, [isLoggedIn, activeTab, latestPurchaseId, lastSeenPurchaseId, username, userRole, getPurchaseStorageKey]);
+
+  const unseenPurchasesCount = purchases.filter(
+    (p) => Number(p.id || 0) > lastSeenPurchaseId
+  ).length;
+
+  const isItemLowStock = (item) => {
+    if (!item) return false;
+    const qty = Number(item.quantity || 0);
+    return qty <= 50;
+  };
+
+  const isPendingAdminApprovalStatus = (st) => {
+    const s = (st || '').trim().toLowerCase();
+    return s.startsWith('pending admin') || s.startsWith('pending audit');
+  };
+
+  const isDeclinedStatus = (st) => {
+    const s = (st || '').trim().toLowerCase();
+    return s.startsWith('declined') || s.startsWith('not approved');
+  };
 
   const fetchAppliances = useCallback(async () => {
     try {
@@ -153,9 +218,17 @@ function App() {
     return () => clearInterval(intervalId);
   }, [isLoggedIn, refreshAllData]);
 
-  const navigateToTab = (tabName) => {
+  const navigateToTab = (tabName, filterName = 'all') => {
     setActiveTab(tabName);
-    setNotiFilter('all');
+    setNotiFilter(tabName === 'notifications' ? filterName : 'all');
+
+    if (tabName === 'history' && latestPurchaseId > lastSeenPurchaseId) {
+      setLastSeenPurchaseId(latestPurchaseId);
+      if (username) {
+        localStorage.setItem(getPurchaseStorageKey(username, userRole), String(latestPurchaseId));
+      }
+    }
+
     if (isLoggedIn) {
       refreshAllData();
     }
@@ -206,6 +279,7 @@ function App() {
     setSelectedItem(null);
     setShowRestockConfirmModal(false);
     setShowSaleConfirmModal(false);
+    setShowAuditReportModal(false);
     setActiveTab('home');
     setNotiFilter('all');
     sessionStorage.clear();
@@ -272,6 +346,67 @@ function App() {
     }
   };
 
+  const openAuditReportModal = (prefillOrder = null) => {
+    const defaultProduct = prefillOrder?.appliance_name || (appliances[0]?.name || '');
+    setAuditReportForm({
+      anomaly_type: 'Restock Quantity Discrepancy',
+      product_name: defaultProduct,
+      reference_id: prefillOrder ? `Order #${prefillOrder.id}` : '',
+      description: prefillOrder
+        ? `Ordered: ${prefillOrder.quantity}, Received: ${prefillOrder.received_quantity ?? '—'}. `
+        : ''
+    });
+    setShowAuditReportModal(true);
+  };
+
+  const handleSubmitAuditReport = async (e) => {
+    e.preventDefault();
+    if (!auditReportForm.product_name) {
+      alert('Please select a product name!');
+      return;
+    }
+    try {
+      await axios.post('http://localhost:5000/api/audit-reports', {
+        product_name: auditReportForm.product_name,
+        anomaly_type: auditReportForm.anomaly_type,
+        reference_id: auditReportForm.reference_id,
+        description: auditReportForm.description,
+        reported_by: username || 'Audit'
+      });
+      setShowAuditReportModal(false);
+      setAuditReportForm({
+        anomaly_type: 'Restock Quantity Discrepancy',
+        product_name: '',
+        reference_id: '',
+        description: ''
+      });
+      await fetchIncidents();
+      notifyOtherTabs('incidents_updated');
+      alert('Audit anomaly report sent to Admin for approval!');
+    } catch (error) {
+      console.error('Error submitting audit anomaly report:', error);
+      const serverMsg = error.response?.data?.error;
+      const statusCode = error.response?.status;
+      if (serverMsg) {
+        alert(`Failed to submit audit report (${statusCode}): ${serverMsg}`);
+      } else if (statusCode) {
+        alert(`Failed to submit audit report (HTTP ${statusCode}). Make sure the backend server is running with /api/audit-reports.`);
+      } else {
+        alert(`Failed to reach backend server (${error.message || 'Network Error'}). Make sure http://localhost:5000 is running with /api/audit-reports.`);
+      }
+    }
+  };
+
+  const handleUpdateIncidentStatus = async (incidentId, nextStatus) => {
+    try {
+      await axios.put(`http://localhost:5000/api/incidents/${incidentId}/status`, { status: nextStatus });
+      await fetchIncidents();
+      notifyOtherTabs('incidents_updated');
+    } catch (err) {
+      alert(err.response?.data?.error || 'Failed to update status');
+    }
+  };
+
   const openCardModal = (item) => {
     setSelectedItem(item);
     setShowRestockConfirmModal(false);
@@ -289,8 +424,12 @@ function App() {
     }
   };
 
-  // Step 1: Open second verification confirmation popup
   const handleOpenRestockVerification = () => {
+    const isAuditInitiated = (userRole || '').toLowerCase() === 'audit';
+    if (isAuditInitiated && !isItemLowStock(selectedItem)) {
+      alert('Audit can only request restock for low stock items.');
+      return;
+    }
     if (!purchaseQty || Number(purchaseQty) <= 0) {
       alert('Please enter a valid restock quantity!');
       return;
@@ -298,12 +437,18 @@ function App() {
     setShowRestockConfirmModal(true);
   };
 
-  // Step 2: Execute API request after second verification
   const handleConfirmRestockRequest = async () => {
     const qtyNum = Number(purchaseQty);
     if (!selectedItem || qtyNum <= 0) return;
+    const isAuditInitiated = (userRole || '').toLowerCase() === 'audit';
+    if (isAuditInitiated && !isItemLowStock(selectedItem)) {
+      alert('Audit can only request restock for low stock items.');
+      return;
+    }
+
     setIsSubmittingRestock(true);
     const totalPrice = qtyNum * Number(selectedItem.price);
+    const initialStatus = isAuditInitiated ? 'Pending Admin Approval' : 'Pending Restock';
 
     try {
       await axios.post('http://localhost:5000/api/orders', {
@@ -311,21 +456,76 @@ function App() {
         appliance_name: selectedItem.name,
         quantity: qtyNum,
         total_price: totalPrice,
-        created_by: username || userRole
+        created_by: username || userRole,
+        role: userRole,
+        status: initialStatus
       });
       setShowRestockConfirmModal(false);
       setSelectedItem(null);
       await fetchOrders();
       notifyOtherTabs('orders_updated');
-      alert(`Restock request for ${qtyNum}x ${selectedItem.name} sent to warehouse successfully!`);
+      alert(
+        isAuditInitiated
+          ? `Low-stock restock request for ${qtyNum}x ${selectedItem.name} sent to Admin for approval!`
+          : `Restock request for ${qtyNum}x ${selectedItem.name} sent to warehouse successfully!`
+      );
     } catch (error) {
-      alert('Failed to send restock request.');
+      alert(error.response?.data?.error || 'Failed to send restock request.');
     } finally {
       setIsSubmittingRestock(false);
     }
   };
 
-  // Step 1 (Staff): Open second verification popup for customer sale
+  const handleAdminApproveAuditRestock = async (e, orderId) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+
+    const actor = username || userRole;
+    try {
+      const response = await axios.put(`http://localhost:5000/api/orders/${orderId}/status`, {
+        status: 'Pending Restock',
+        approved_by: actor,
+        username: actor
+      });
+      if (response.status === 200) {
+        await Promise.all([fetchOrders(), fetchAppliances()]);
+        notifyOtherTabs('orders_updated');
+        alert(`Order #${orderId} approved by Admin and sent to Warehouse!`);
+      }
+    } catch (error) {
+      console.error('Admin approval error:', error);
+      alert(error.response?.data?.error || 'Failed to approve restock request.');
+      fetchOrders();
+    }
+  };
+
+  const handleAdminDeclineAuditRestock = async (e, orderId) => {
+    if (e) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+
+    const actor = username || userRole;
+    try {
+      const response = await axios.put(`http://localhost:5000/api/orders/${orderId}/status`, {
+        status: 'Declined by Admin',
+        approved_by: actor,
+        username: actor
+      });
+      if (response.status === 200) {
+        await fetchOrders();
+        notifyOtherTabs('orders_updated');
+        alert(`Order #${orderId} declined by Admin.`);
+      }
+    } catch (error) {
+      console.error('Admin decline error:', error);
+      alert(error.response?.data?.error || 'Failed to decline restock request.');
+      fetchOrders();
+    }
+  };
+
   const handleOpenSaleVerification = () => {
     const qtyNum = Number(purchaseQty);
     if (!qtyNum || qtyNum <= 0) {
@@ -339,7 +539,6 @@ function App() {
     setShowSaleConfirmModal(true);
   };
 
-  // Step 2 (Staff): Execute sale after second verification
   const handleConfirmCustomerPurchase = async () => {
     const qtyNum = Number(purchaseQty);
     if (!selectedItem || qtyNum <= 0) return;
@@ -395,7 +594,7 @@ function App() {
       }
     } catch (error) {
       console.error('Order status update error:', error);
-      alert('Failed to update order status.');
+      alert(error.response?.data?.error || 'Failed to update order status.');
       fetchOrders();
     }
   };
@@ -428,7 +627,7 @@ function App() {
       }
     } catch (error) {
       console.error('Order verification error:', error);
-      alert('Failed to update order status.');
+      alert(error.response?.data?.error || 'Failed to update order status.');
       fetchOrders();
     }
   };
@@ -491,28 +690,56 @@ function App() {
     return matchesMain && matchesSearch;
   });
 
-  const pendingRestocks = orders.filter((order) => {
-    const st = (order.status || '').toLowerCase();
+  const pendingAdminApprovalRestocks = orders.filter((order) =>
+    isPendingAdminApprovalStatus(order.status)
+  );
+
+  const pendingAdminApprovalAuditReports = incidents.filter(
+    (inc) => inc.status === 'Pending Admin Review'
+  );
+
+  const visibleOrders = userRole === 'warehouse'
+    ? orders.filter((order) => !isPendingAdminApprovalStatus(order.status) && !isDeclinedStatus(order.status))
+    : orders;
+
+  const pendingRestocks = visibleOrders.filter((order) => {
+    const st = (order.status || '').trim().toLowerCase();
     return st === 'pending restock' || st === '';
   });
 
-  const onProcessRestocks = orders.filter((order) => {
-    const st = (order.status || '').toLowerCase();
+  const onProcessRestocks = visibleOrders.filter((order) => {
+    const st = (order.status || '').trim().toLowerCase();
     return st === 'restock received by warehouse';
   });
 
-  const toShipRestocks = orders.filter((order) => {
-    const st = (order.status || '').toLowerCase();
+  const toShipRestocks = visibleOrders.filter((order) => {
+    const st = (order.status || '').trim().toLowerCase();
     return st === 'shipping';
   });
 
-  const successfulRestocks = orders.filter((order) => {
-    const st = (order.status || '').toLowerCase();
+  const successfulRestocks = visibleOrders.filter((order) => {
+    const st = (order.status || '').trim().toLowerCase();
     return st === 'received by admin';
   });
 
-  const openIncidents = incidents.filter((inc) => inc.status === 'Open');
-  const totalNotificationBadge = pendingRestocks.length + onProcessRestocks.length + toShipRestocks.length + openIncidents.length;
+  const visibleIncidents = userRole === 'warehouse'
+    ? incidents.filter(
+        (inc) => inc.status === 'Escalated to Warehouse' || inc.status === 'Resolved'
+      )
+    : incidents;
+
+  const openIncidents = visibleIncidents.filter((inc) => inc.status !== 'Resolved');
+
+  const adminBadgeCount = pendingAdminApprovalRestocks.length + pendingRestocks.length + onProcessRestocks.length + toShipRestocks.length + openIncidents.length;
+  const warehouseBadgeCount = pendingRestocks.length + onProcessRestocks.length + toShipRestocks.length + openIncidents.length;
+  const auditBadgeCount = pendingAdminApprovalRestocks.length + pendingRestocks.length + onProcessRestocks.length + toShipRestocks.length + openIncidents.length;
+
+  const totalNotificationBadge =
+    userRole === 'admin'
+      ? adminBadgeCount
+      : userRole === 'warehouse'
+        ? warehouseBadgeCount
+        : auditBadgeCount;
 
   const globalBackgroundStyle = {
     backgroundImage: `linear-gradient(rgba(11, 15, 12, 0.72), rgba(11, 15, 12, 0.82)), url(${process.env.PUBLIC_URL}/emerald-bg.png)`,
@@ -555,7 +782,6 @@ function App() {
 
   return (
     <div className="app-layout" style={globalBackgroundStyle}>
-      {/* Hide native up/down number arrows & style 3-line sidebar toggle */}
       <style>{`
         .no-spinner::-webkit-outer-spin-button,
         .no-spinner::-webkit-inner-spin-button {
@@ -636,7 +862,7 @@ function App() {
 
               {(userRole === 'admin' || userRole === 'warehouse' || userRole === 'audit') && (
                 <button
-                  onClick={() => navigateToTab('notifications')}
+                  onClick={() => navigateToTab('notifications', 'all')}
                   className={`nav-link ${activeTab === 'notifications' ? 'active' : ''}`}
                 >
                   <span> Notification</span>
@@ -650,7 +876,7 @@ function App() {
                   className={`nav-link ${activeTab === 'history' ? 'active' : ''}`}
                 >
                   <span> Purchase History</span>
-                  {purchases.length > 0 && <span className="badge badge-blue">{purchases.length}</span>}
+                  {unseenPurchasesCount > 0 && <span className="badge badge-blue">{unseenPurchasesCount}</span>}
                 </button>
               )}
 
@@ -702,6 +928,36 @@ function App() {
           <p>Welcome back, {username}!</p>
         </div>
 
+        {userRole === 'admin' && pendingAdminApprovalRestocks.length > 0 && !(activeTab === 'notifications' && notiFilter === 'restocks') && (
+          <div className="admin-approval-banner">
+            <div>
+              <strong>🔔 Admin Approval Needed:</strong> {pendingAdminApprovalRestocks.length} low-stock restock request(s) from Audit waiting for your approval before going to Warehouse.
+            </div>
+            <button
+              type="button"
+              className="btn-wf-amber"
+              onClick={() => navigateToTab('notifications', 'restocks')}
+            >
+              Review in Notifications
+            </button>
+          </div>
+        )}
+
+        {userRole === 'admin' && pendingAdminApprovalAuditReports.length > 0 && !(activeTab === 'notifications' && notiFilter === 'incidents') && (
+          <div className="admin-approval-banner">
+            <div>
+              <strong>🚨 Audit Report Approval Needed:</strong> {pendingAdminApprovalAuditReports.length} anomaly report(s) from Audit waiting for your review before escalating to Warehouse.
+            </div>
+            <button
+              type="button"
+              className="btn-wf-amber"
+              onClick={() => navigateToTab('notifications', 'incidents')}
+            >
+              Review in Notifications
+            </button>
+          </div>
+        )}
+
         {activeTab === 'home' && (
           <div className="tab-content">
             <div className="category-selection-container">
@@ -731,7 +987,7 @@ function App() {
             </div>
 
             <div className="toolbar-container">
-              <input type="text" className="search-input" placeholder="Search product name, code, brand..." value={search} onChange={(e) => setSearch(e.target.value)} />
+              <input type="text" className="search-input" placeholder="Search product" value={search} onChange={(e) => setSearch(e.target.value)} />
 
               {userRole === 'admin' && (
                 <button className="btn-add" onClick={openAddModal}>
@@ -745,10 +1001,10 @@ function App() {
             <div className="product-grid">
               {filteredAppliances.length > 0 ? (
                 filteredAppliances.map((item) => {
-                  const isLowStock = item.quantity <= 50 || item.quantity <= (item.max_stock || 100) * 0.5;
+                  const isLowStock = isItemLowStock(item);
                   return (
                     <div key={item.id} className="product-card" onClick={() => openCardModal(item)}>
-                      {isLowStock && <span className="low-stock-badge" title="Low Stock (less than or equal to 50 or 50%)">!</span>}
+                      {isLowStock && <span className="low-stock-badge" title="Low Stock (50 or below)">!</span>}
                       <div className="product-name">{item.name}</div>
 
                       <div className="product-specs-list">
@@ -833,11 +1089,10 @@ function App() {
           </div>
         )}
 
-        {/* Role Management Tab */}
         {activeTab === 'roles' && (userRole === 'admin' || userRole === 'audit') && (
           <div className="tab-content">
             <div className="table-container-card">
-              <h3>👥 User Role Management {userRole === 'audit'}</h3>
+              <h3>👥 User Role Management</h3>
               {systemUsers.length > 0 ? (
                 <div className="table-responsive">
                   <table>
@@ -896,7 +1151,6 @@ function App() {
           </div>
         )}
 
-        {/* PURCHASE HISTORY TABLE */}
         {activeTab === 'history' && (userRole === 'staff' || userRole === 'admin' || userRole === 'audit') && (
           <div className="tab-content">
             <div className="table-container-card">
@@ -915,16 +1169,29 @@ function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {purchases.map((p) => (
-                        <tr key={p.id}>
-                          <td className="table-muted">#{p.id}</td>
-                          <td className="table-bold">{p.appliance_name}</td>
-                          <td>{p.quantity}</td>
-                          <td className="table-emerald">₱{Number(p.total_price).toFixed(2)}</td>
-                          <td className="table-muted">{p.purchased_by}</td>
-                          <td className="table-muted text-sm">{p.created_at ? new Date(p.created_at).toLocaleString() : 'N/A'}</td>
-                        </tr>
-                      ))}
+                      {purchases.map((p) => {
+                        const isNewRow = Number(p.id || 0) > lastSeenPurchaseId;
+                        return (
+                          <tr key={p.id}>
+                            <td className="table-muted">
+                              #{p.id}
+                              {isNewRow && (
+                                <span
+                                  className="badge badge-blue"
+                                  style={{ marginLeft: '6px' }}
+                                >
+                                  NEW
+                                </span>
+                              )}
+                            </td>
+                            <td className="table-bold">{p.appliance_name}</td>
+                            <td>{p.quantity}</td>
+                            <td className="table-emerald">₱{Number(p.total_price).toFixed(2)}</td>
+                            <td className="table-muted">{p.purchased_by}</td>
+                            <td className="table-muted text-sm">{p.created_at ? new Date(p.created_at).toLocaleString() : 'N/A'}</td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -935,53 +1202,81 @@ function App() {
           </div>
         )}
 
-        {/* NOTIFICATIONS TAB */}
         {activeTab === 'notifications' && (userRole === 'admin' || userRole === 'warehouse' || userRole === 'audit') && (
           <div className="tab-content">
             <div className="notification-section">
               <div className="sub-chips-row">
                 <button className={`sub-chip ${notiFilter === 'all' ? 'active' : ''}`} onClick={() => setNotiFilter('all')}>All Notifications</button>
-                <button className={`sub-chip ${notiFilter === 'restocks' ? 'active' : ''}`} onClick={() => setNotiFilter('restocks')}>🚚 Restock Requests {pendingRestocks.length > 0 && `(${pendingRestocks.length})`}</button>
+                <button className={`sub-chip ${notiFilter === 'restocks' ? 'active' : ''}`} onClick={() => setNotiFilter('restocks')}>
+                  🚚 Restock Requests{' '}
+                  {(pendingRestocks.length + (userRole === 'admin' ? pendingAdminApprovalRestocks.length : 0)) > 0 &&
+                    `(${pendingRestocks.length + (userRole === 'admin' ? pendingAdminApprovalRestocks.length : 0)})`}
+                </button>
                 <button className={`sub-chip ${notiFilter === 'incidents' ? 'active' : ''}`} onClick={() => setNotiFilter('incidents')}>🚨 Incident Reports {openIncidents.length > 0 && `(${openIncidents.length})`}</button>
               </div>
+
+              {userRole === 'admin' && pendingAdminApprovalRestocks.length > 0 && notiFilter !== 'incidents' && (
+                <div className="admin-approval-banner">
+                  <div>
+                    <strong>🔔 Pending Admin Approval ({pendingAdminApprovalRestocks.length}):</strong> Audit restock request(s) below require your approval before moving to Warehouse.
+                  </div>
+                </div>
+              )}
+
+              {userRole === 'admin' && pendingAdminApprovalAuditReports.length > 0 && notiFilter !== 'restocks' && (
+                <div className="admin-approval-banner">
+                  <div>
+                    <strong>🚨 Pending Audit Report Approval ({pendingAdminApprovalAuditReports.length}):</strong> Audit anomaly report(s) below require your review before escalating to Warehouse.
+                  </div>
+                </div>
+              )}
 
               {(notiFilter === 'all' || notiFilter === 'incidents') && (
                 <>
                   <div className="section-header-row">
-                    <h3>🚨 Incident Reports</h3>
-                    {userRole === 'admin' && (
-                      <button className="btn-add btn-crimson" onClick={() => setShowIncidentModal(true)}>+ File Incident Report</button>
-                    )}
+                    <h3>🚨 Incident & Audit Reports</h3>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    </div>
                   </div>
 
                   <div className="incident-list-container">
-                    {incidents.length > 0 ? (
-                      incidents.map((inc) => {
-                        const isOpen = inc.status === 'Open';
+                    {visibleIncidents.length > 0 ? (
+                      visibleIncidents.map((inc) => {
+                        const isResolved = inc.status === 'Resolved';
+                        const isPendingAdmin = inc.status === 'Pending Admin Review';
+                        const displayStatus = isPendingAdmin ? 'Awaiting Admin Approval' : inc.status;
+                        const pillClass = isResolved
+                          ? 'pill-emerald'
+                          : inc.status === 'Escalated to Warehouse'
+                            ? 'pill-emerald'
+                            : 'pill-amber';
+
                         return (
-                          <div key={inc.id} className={`incident-card ${isOpen ? 'incident-open' : 'incident-resolved'}`}>
+                          <div key={inc.id} className={`incident-card ${isResolved ? 'incident-resolved' : 'incident-open'}`}>
                             <div>
                               <div className="incident-title-row">
                                 <strong>Product: {inc.title}</strong>
-                                <span className={`status-pill ${isOpen ? 'pill-amber' : 'pill-emerald'}`}>
-                                  {inc.status}
+                                <span className={`status-pill ${pillClass}`}>
+                                  {displayStatus}
                                 </span>
                               </div>
                               <p className="incident-desc"><strong>Issue:</strong> {inc.description}</p>
                               <small className="incident-reporter">Reported by: <strong>{inc.reported_by}</strong></small>
                             </div>
-                            <div>
-                              {userRole === 'admin' && isOpen && (
+                            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                              {userRole === 'admin' && isPendingAdmin && (
                                 <button
-                                  onClick={async () => {
-                                    try {
-                                      await axios.put(`http://localhost:5000/api/incidents/${inc.id}/status`, { status: 'Resolved' });
-                                      await fetchIncidents();
-                                      notifyOtherTabs('incidents_updated');
-                                    } catch (err) {
-                                      alert('Failed to update status');
-                                    }
-                                  }}
+                                  type="button"
+                                  onClick={() => handleUpdateIncidentStatus(inc.id, 'Escalated to Warehouse')}
+                                  className="btn-wf-amber"
+                                >
+                                  Approve & Send to WH
+                                </button>
+                              )}
+                              {userRole === 'admin' && !isResolved && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleUpdateIncidentStatus(inc.id, 'Resolved')}
                                   className="btn-resolve"
                                 >
                                   Mark as Resolved
@@ -992,7 +1287,11 @@ function App() {
                         );
                       })
                     ) : (
-                      <p className="no-notifications empty-box">No incident reports found.</p>
+                      <p className="no-notifications empty-box">
+                        {userRole === 'warehouse'
+                          ? 'No incident reports escalated to Warehouse yet.'
+                          : 'No incident reports found.'}
+                      </p>
                     )}
                   </div>
                 </>
@@ -1001,7 +1300,7 @@ function App() {
               {(notiFilter === 'all' || notiFilter === 'restocks') && (
                 <div className="table-container-card">
                   <h3>🚚 Shipping Tracker</h3>
-                  {orders.length > 0 ? (
+                  {visibleOrders.length > 0 ? (
                     <div className="table-responsive">
                       <table>
                         <thead>
@@ -1015,14 +1314,19 @@ function App() {
                           </tr>
                         </thead>
                         <tbody>
-                          {orders.map((order) => {
+                          {visibleOrders.map((order) => {
                             const rawStatus = order.status ? order.status.trim() : 'Pending Restock';
                             const statusLower = rawStatus.toLowerCase();
 
+                            const isPendingAdminApproval = isPendingAdminApprovalStatus(rawStatus);
+                            const isDeclined = isDeclinedStatus(rawStatus);
                             const isPending = statusLower === 'pending restock' || statusLower === '';
                             const isReceivedByWarehouse = statusLower === 'restock received by warehouse';
                             const isShipping = statusLower === 'shipping';
                             const isCompleted = statusLower === 'received by admin';
+
+                            const receivedNum = order.received_quantity ?? order.quantity;
+                            const hasDiscrepancy = isCompleted && Number(receivedNum) !== Number(order.quantity);
 
                             const currentRole = (userRole || '').toLowerCase();
 
@@ -1034,7 +1338,12 @@ function App() {
                                 </td>
                                 <td>
                                   <div className="table-bold">{order.appliance_name}</div>
-                                  <div className="text-sm table-muted">Ordered: {order.quantity} | Received: {isCompleted ? (order.received_quantity ?? order.quantity) : '—'}</div>
+                                  <div className="text-sm table-muted">Ordered: {order.quantity} | Received: {isCompleted ? receivedNum : '—'}</div>
+                                  {hasDiscrepancy && (
+                                    <div className="text-sm metric-amber" style={{ fontWeight: 600 }}>
+                                      ⚠️ Discrepancy: {Number(receivedNum) - Number(order.quantity)} unit(s)
+                                    </div>
+                                  )}
                                 </td>
                                 <td className="table-emerald">₱{Number(order.total_price).toFixed(2)}</td>
                                 <td>
@@ -1047,7 +1356,7 @@ function App() {
                                 </td>
                                 <td>
                                   <div className="progress-steps-container">
-                                    <div className={`p-step ${isReceivedByWarehouse || isShipping || isCompleted ? 'completed' : ''}`} title="Order Received">1</div>
+                                    <div className={`p-step ${isPending || isReceivedByWarehouse || isShipping || isCompleted ? 'completed' : ''}`} title="Approved & Sent to WH">1</div>
                                     <div className="p-line"></div>
                                     <div className={`p-step ${isReceivedByWarehouse || isShipping || isCompleted ? 'completed' : ''}`} title="Processing / Received by WH">2</div>
                                     <div className="p-line"></div>
@@ -1056,6 +1365,8 @@ function App() {
                                     <div className={`p-step ${isCompleted ? 'completed' : ''}`} title="Delivered / Received by Admin">4</div>
                                   </div>
                                   <div className="progress-label">
+                                    {isPendingAdminApproval && 'Pending Admin Approval'}
+                                    {isDeclined && 'Declined by Admin'}
                                     {isPending && 'Pending'}
                                     {isReceivedByWarehouse && 'Processing'}
                                     {isShipping && 'In Transit (Dispatch)'}
@@ -1080,7 +1391,7 @@ function App() {
                                           onClick={(e) => handleUpdateOrderStatus(e, order.id, 'Shipping')}
                                           className="btn-wf-emerald"
                                         >
-                                          Shipping (Dispatch)
+                                          Shipping
                                         </button>
                                       )}
                                       {isShipping && <span className="wf-label-emerald"> 🚚 In Transit to Admin</span>}
@@ -1089,8 +1400,27 @@ function App() {
                                   )}
 
                                   {currentRole === 'admin' && (
-                                    <div>
-                                      {isPending && <span className="wf-label-amber">⌛ Waiting for Warehouse</span>}
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
+                                      {isPendingAdminApproval && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => handleAdminApproveAuditRestock(e, order.id)}
+                                            className="btn-wf-emerald"
+                                          >
+                                            Approve & Send to WH
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => handleAdminDeclineAuditRestock(e, order.id)}
+                                            className="btn-table-delete"
+                                          >
+                                            Decline
+                                          </button>
+                                        </>
+                                      )}
+                                      {isDeclined && <span className="wf-label-amber">❌ Declined by Admin</span>}
+                                      {isPending && <span className="wf-label-amber">⌛ Sent to Warehouse</span>}
                                       {isReceivedByWarehouse && <span className="wf-label-emerald">📦 Processing by WH</span>}
                                       {isShipping && (
                                         <button
@@ -1098,19 +1428,29 @@ function App() {
                                           onClick={(e) => handleAdminReceiveShipping(e, order.id, order.quantity)}
                                           className="btn-wf-emerald"
                                         >
-                                          Receive Shipping (Deliver)
+                                          Receive Shipping
                                         </button>
                                       )}
-                                      {isCompleted && <span className="wf-label-emerald">✅ Stock Delivered & Updated</span>}
+                                      {isCompleted && <span className="wf-label-emerald">✅ Stock Delivered</span>}
                                     </div>
                                   )}
 
                                   {currentRole === 'audit' && (
-                                    <div>
-                                      {isPending && <span className="wf-label-amber">⌛ Waiting for Warehouse</span>}
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'flex-start' }}>
+                                      {isPendingAdminApproval && <span className="wf-label-amber">⌛ Waiting for Admin Approval</span>}
+                                      {isDeclined && <span className="wf-label-amber">❌ Declined by Admin</span>}
+                                      {isPending && <span className="wf-label-emerald">📤 Approved — Sent to Warehouse</span>}
                                       {isReceivedByWarehouse && <span className="wf-label-emerald">📦 Processing by WH</span>}
                                       {isShipping && <span className="wf-label-emerald">🚚 In Transit to Admin</span>}
-                                      {isCompleted && <span className="wf-label-emerald">✅ Stock Delivered & Updated</span>}
+                                      {isCompleted && <span className="wf-label-emerald">✅ Stock Delivered</span>}
+                                      <button
+                                        type="button"
+                                        onClick={() => openAuditReportModal(order)}
+                                        className="btn-cancel"
+                                        style={{ padding: '4px 10px', fontSize: '0.78rem' }}
+                                      >
+                                        Report to Admin
+                                      </button>
                                     </div>
                                   )}
                                 </td>
@@ -1151,6 +1491,65 @@ function App() {
                   <p className="service-card-desc">File and manage incident reports sent directly to the warehouse.</p>
                 </div>
               </div>
+            </div>
+          </div>
+        )}
+
+        {showAuditReportModal && (
+          <div className="modal-overlay" onClick={() => setShowAuditReportModal(false)}>
+            <div className="modal-content" onClick={(e) => e.stopPropagation()}>
+              <h2>Send Anomaly Report to Admin</h2>
+              <form onSubmit={handleSubmitAuditReport}>
+                <div className="modal-inputs">
+                  <label>Anomaly Type</label>
+                  <select
+                    value={auditReportForm.anomaly_type}
+                    onChange={(e) => setAuditReportForm({ ...auditReportForm, anomaly_type: e.target.value })}
+                    className="dropdown-input"
+                  >
+                    {anomalyTypesList.map((type) => (
+                      <option key={type} value={type}>{type}</option>
+                    ))}
+                  </select>
+
+                  <label>Product Name</label>
+                  <select
+                    value={auditReportForm.product_name}
+                    onChange={(e) => setAuditReportForm({ ...auditReportForm, product_name: e.target.value })}
+                    className="dropdown-input"
+                    required
+                  >
+                    <option value="">-- Select Product --</option>
+                    {appliances.map((item) => (
+                      <option key={item.id} value={item.name}>
+                        {item.name} {item.brand ? `(${item.brand})` : ''}
+                      </option>
+                    ))}
+                  </select>
+
+                  <label>Order / Record Reference (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Order #12"
+                    value={auditReportForm.reference_id}
+                    onChange={(e) => setAuditReportForm({ ...auditReportForm, reference_id: e.target.value })}
+                  />
+
+                  <label>Audit Findings & Details</label>
+                  <textarea
+                    rows="4"
+                    placeholder="Describe the restock mismatch, missing units, or audit trail anomaly..."
+                    value={auditReportForm.description}
+                    onChange={(e) => setAuditReportForm({ ...auditReportForm, description: e.target.value })}
+                    required
+                  />
+                </div>
+
+                <div className="action-buttons">
+                  <button type="submit" className="btn-add btn-amber">Submit for Admin Approval</button>
+                  <button type="button" className="btn-cancel" onClick={() => setShowAuditReportModal(false)}>Cancel</button>
+                </div>
+              </form>
             </div>
           </div>
         )}
@@ -1306,118 +1705,6 @@ function App() {
                   <label>Price (₱)</label>
                   <input type="number" step="0.01" value={editFormData.price || 0} onChange={(e) => setEditFormData({ ...editFormData, price: e.target.value })} />
 
-                  {/* UPGRADED WAREHOUSE RESTOCK PANEL */}
-                  <div
-                    style={{
-                      marginTop: '18px',
-                      padding: '16px',
-                      borderRadius: '10px',
-                      background: 'linear-gradient(145deg, rgba(16, 28, 21, 0.95), rgba(11, 18, 14, 0.98))',
-                      border: '1px solid rgba(129, 199, 132, 0.35)',
-                      boxShadow: '0 6px 18px rgba(0, 0, 0, 0.35)'
-                    }}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                      <h4 style={{ margin: 0, color: '#81c784', fontSize: '15px', letterSpacing: '0.3px' }}>
-                        🚚 Request Warehouse Restock
-                      </h4>
-                      <span
-                        style={{
-                          fontSize: '12px',
-                          padding: '3px 8px',
-                          borderRadius: '999px',
-                          backgroundColor: 'rgba(129, 199, 132, 0.14)',
-                          color: '#a5d6a7',
-                          border: '1px solid rgba(129, 199, 132, 0.25)'
-                        }}
-                      >
-                        Current Stock: <strong>{selectedItem.quantity}</strong>
-                      </span>
-                    </div>
-
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px', flexWrap: 'wrap' }}>
-                      <label style={{ margin: 0, fontSize: '13px', color: '#d1d5db' }}>Order Qty:</label>
-                      <input
-                        type="number"
-                        min="1"
-                        value={purchaseQty}
-                        onChange={(e) => {
-                          const raw = e.target.value;
-                          if (raw === '') {
-                            setPurchaseQty('');
-                            return;
-                          }
-                          const parsed = Number(raw);
-                          if (!Number.isNaN(parsed)) {
-                            setPurchaseQty(parsed < 0 ? 0 : parsed);
-                          }
-                        }}
-                        onBlur={() => {
-                          if (!purchaseQty || Number(purchaseQty) < 1) {
-                            setPurchaseQty(1);
-                          }
-                        }}
-                        className="restock-qty-input no-spinner"
-                        style={{ width: '90px', textAlign: 'center', fontWeight: '600' }}
-                      />
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        {[10, 25, 50].map((inc) => (
-                          <button
-                            key={inc}
-                            type="button"
-                            onClick={() => setPurchaseQty((prev) => Number(prev || 0) + inc)}
-                            style={{
-                              padding: '5px 10px',
-                              fontSize: '12px',
-                              borderRadius: '6px',
-                              border: '1px solid rgba(129, 199, 132, 0.35)',
-                              backgroundColor: 'rgba(129, 199, 132, 0.1)',
-                              color: '#81c784',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            +{inc}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: '1fr 1fr',
-                        gap: '8px',
-                        padding: '10px 12px',
-                        borderRadius: '8px',
-                        backgroundColor: 'rgba(0, 0, 0, 0.32)',
-                        marginBottom: '12px',
-                        fontSize: '13px'
-                      }}
-                    >
-                      <div>
-                        <span style={{ color: '#9ca3af', display: 'block', fontSize: '11px' }}>Projected Stock</span>
-                        <strong style={{ color: '#81c784' }}>
-                          {Number(selectedItem.quantity) + Number(purchaseQty || 0)} units
-                        </strong>
-                      </div>
-                      <div style={{ textAlign: 'right' }}>
-                        <span style={{ color: '#9ca3af', display: 'block', fontSize: '11px' }}>Estimated Total</span>
-                        <strong style={{ color: '#fbbf24' }}>
-                          ₱{(Number(purchaseQty || 0) * Number(selectedItem.price || 0)).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                        </strong>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      className="btn-save btn-amber"
-                      onClick={handleOpenRestockVerification}
-                      style={{ width: '100%', fontWeight: '600', padding: '10px' }}
-                    >
-                      Request Restock
-                    </button>
-                  </div>
-
                   <div className="action-buttons" style={{ marginTop: '14px' }}>
                     <button className="btn-save btn-blue" onClick={handleAdminSaveEdit}>Save Changes</button>
                     <button className="btn-delete" onClick={() => handleDelete(selectedItem.id)}>Delete Item</button>
@@ -1432,7 +1719,6 @@ function App() {
                   <p><strong>Price:</strong> ₱{Number(selectedItem.price).toFixed(2)}</p>
                   <p><strong>Stock Available:</strong> {selectedItem.quantity}</p>
 
-                  {/* UPGRADED STAFF PROCESS SALE PANEL */}
                   <div
                     style={{
                       marginTop: '16px',
@@ -1553,6 +1839,163 @@ function App() {
                     <button className="btn-cancel" onClick={() => setSelectedItem(null)}>Close</button>
                   </div>
                 </div>
+              ) : userRole === 'audit' ? (
+                <div>
+                  <p><strong>Brand:</strong> {selectedItem.brand}</p>
+                  <p><strong>Category:</strong> {selectedItem.category}</p>
+                  <p><strong>Size:</strong> {selectedItem.size || 'N/A'}</p>
+                  <p><strong>Price:</strong> ₱{Number(selectedItem.price).toFixed(2)}</p>
+                  <p>
+                    <strong>Stock Available:</strong> {selectedItem.quantity}{' '}
+                    {isItemLowStock(selectedItem) && <span style={{ color: '#ef4444', fontWeight: 600 }}>(Low Stock!)</span>}
+                  </p>
+
+                  {isItemLowStock(selectedItem) ? (
+                    <div
+                      style={{
+                        marginTop: '18px',
+                        padding: '18px',
+                        borderRadius: '14px',
+                        backgroundColor: '#09150d',
+                        border: '1px solid rgba(74, 222, 128, 0.2)',
+                        boxShadow: '0 8px 24px rgba(0, 0, 0, 0.45)'
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', gap: '10px', flexWrap: 'wrap' }}>
+                        <h4 style={{ margin: 0, color: '#4ade80', fontSize: '16px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
+                          <span>🚚</span>
+                          <span>Request Warehouse Restock</span>
+                        </h4>
+                        <span
+                          style={{
+                            fontSize: '13px',
+                            padding: '5px 12px',
+                            borderRadius: '999px',
+                            backgroundColor: 'rgba(20, 83, 45, 0.35)',
+                            color: '#bbf7d0',
+                            border: '1px solid rgba(74, 222, 128, 0.28)',
+                            fontWeight: 500
+                          }}
+                        >
+                          Current Stock: <strong style={{ color: '#ffffff', fontWeight: 700 }}>{selectedItem.quantity}</strong>
+                        </span>
+                      </div>
+
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px', flexWrap: 'wrap' }}>
+                        <label style={{ margin: 0, fontSize: '14px', color: '#e5e7eb', fontWeight: 500 }}>Order Qty:</label>
+                        <input
+                          type="number"
+                          min="1"
+                          value={purchaseQty}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            if (raw === '') {
+                              setPurchaseQty('');
+                              return;
+                            }
+                            const parsed = Number(raw);
+                            if (!Number.isNaN(parsed)) {
+                              setPurchaseQty(parsed < 0 ? 0 : parsed);
+                            }
+                          }}
+                          onBlur={() => {
+                            if (!purchaseQty || Number(purchaseQty) < 1) {
+                              setPurchaseQty(1);
+                            }
+                          }}
+                          className="restock-qty-input no-spinner"
+                          style={{
+                            width: '105px',
+                            height: '42px',
+                            textAlign: 'center',
+                            fontWeight: 700,
+                            fontSize: '15px',
+                            color: '#ffffff',
+                            backgroundColor: '#050b07',
+                            border: '1px solid rgba(255, 255, 255, 0.08)',
+                            borderRadius: '8px'
+                          }}
+                        />
+                        <div style={{ display: 'flex', gap: '8px' }}>
+                          {[10, 25, 50].map((inc) => (
+                            <button
+                              key={inc}
+                              type="button"
+                              onClick={() => setPurchaseQty((prev) => Number(prev || 0) + inc)}
+                              style={{
+                                height: '42px',
+                                padding: '0 14px',
+                                fontSize: '14px',
+                                fontWeight: 600,
+                                borderRadius: '8px',
+                                border: '1px solid rgba(74, 222, 128, 0.25)',
+                                backgroundColor: 'rgba(20, 83, 45, 0.25)',
+                                color: '#4ade80',
+                                cursor: 'pointer'
+                              }}
+                            >
+                              +{inc}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div
+                        style={{
+                          padding: '12px 16px',
+                          borderRadius: '10px',
+                          backgroundColor: '#050b07',
+                          border: '1px solid rgba(255, 255, 255, 0.05)',
+                          marginBottom: '16px'
+                        }}
+                      >
+                        <span style={{ color: '#9ca3af', display: 'block', fontSize: '13px', marginBottom: '2px' }}>
+                          Projected Stock
+                        </span>
+                        <strong style={{ color: '#4ade80', fontSize: '16px', fontWeight: 700 }}>
+                          {Number(selectedItem.quantity) + Number(purchaseQty || 0)} units
+                        </strong>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleOpenRestockVerification}
+                        style={{
+                          width: '100%',
+                          fontWeight: 700,
+                          fontSize: '15px',
+                          padding: '12px 16px',
+                          borderRadius: '10px',
+                          border: 'none',
+                          backgroundColor: '#f59e0b',
+                          color: '#ffffff',
+                          cursor: 'pointer',
+                          boxShadow: '0 4px 14px rgba(245, 158, 11, 0.25)'
+                        }}
+                      >
+                        Request Restock
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      style={{
+                        marginTop: '16px',
+                        padding: '12px 14px',
+                        borderRadius: '8px',
+                        backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                        border: '1px solid rgba(255, 255, 255, 0.1)',
+                        fontSize: '13px',
+                        color: '#9ca3af'
+                      }}
+                    >
+                      Item is not currently at low stock. Audit restock requests are only available for low stock items.
+                    </div>
+                  )}
+
+                  <div className="action-buttons" style={{ marginTop: '14px' }}>
+                    <button className="btn-cancel" onClick={() => setSelectedItem(null)}>Close</button>
+                  </div>
+                </div>
               ) : (
                 <div>
                   <p><strong>Brand:</strong> {selectedItem.brand}</p>
@@ -1570,7 +2013,6 @@ function App() {
           </div>
         )}
 
-        {/* SECOND VERIFICATION CONFIRMATION POPUP FOR RESTOCK */}
         {selectedItem && showRestockConfirmModal && (
           <div
             className="modal-overlay"
@@ -1588,10 +2030,12 @@ function App() {
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px' }}>
                 <span style={{ fontSize: '22px' }}>🔔</span>
-                <h3 style={{ margin: 0, color: '#81c784' }}>Verify Warehouse Restock</h3>
+                <h3 style={{ margin: 0, color: '#81c784' }}>Verify Restock Request</h3>
               </div>
               <p style={{ color: '#d1d5db', fontSize: '14px', marginBottom: '14px' }}>
-                Please confirm the restock details below before dispatching this request to the warehouse:
+                {userRole === 'audit'
+                  ? 'This will notify Admin first. Once approved by Admin, it will go to Warehouse:'
+                  : 'Please confirm the restock details below before dispatching this request to the warehouse:'}
               </p>
 
               <div
@@ -1621,12 +2065,6 @@ function App() {
                     {selectedItem.quantity} → {Number(selectedItem.quantity) + Number(purchaseQty)}
                   </strong>
                 </div>
-                <div style={{ display: 'flex', justifyContent: 'space-between', borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '8px' }}>
-                  <span style={{ color: '#9ca3af' }}>Total Restock Value:</span>
-                  <strong style={{ color: '#fbbf24' }}>
-                    ₱{(Number(purchaseQty) * Number(selectedItem.price)).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                  </strong>
-                </div>
               </div>
 
               <div className="action-buttons" style={{ justifyContent: 'flex-end' }}>
@@ -1651,7 +2089,6 @@ function App() {
           </div>
         )}
 
-        {/* SECOND VERIFICATION CONFIRMATION POPUP FOR STAFF SALE */}
         {selectedItem && showSaleConfirmModal && (
           <div
             className="modal-overlay"
