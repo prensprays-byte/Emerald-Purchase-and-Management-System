@@ -12,7 +12,7 @@ app.get('/', (req, res) => {
   res.send('Emerald System API is running successfully!');
 });
 
-const db = mysql.createConnection({
+const db = mysql.createPool({
   host: process.env.DB_HOST,
   port: process.env.DB_PORT,
   user: process.env.DB_USER,
@@ -21,6 +21,8 @@ const db = mysql.createConnection({
   ssl: {
     rejectUnauthorized: false,
   },
+  waitForConnections: true,
+  connectionLimit: 10,
 });
 
 db.getConnection((err, connection) => {
