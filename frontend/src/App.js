@@ -2,6 +2,8 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import './App.css';
 
+const API_URL = (process.env.REACT_APP_API_URL || 'http://localhost:5000').replace(/\/+$/, '');
+
 function App() {
   const [isLoggedIn, setIsLoggedIn] = useState(() => sessionStorage.getItem('emerald_logged_in') === 'true');
   const [userRole, setUserRole] = useState(() => sessionStorage.getItem('emerald_user_role') || '');
@@ -123,7 +125,7 @@ function App() {
 
   const fetchAppliances = useCallback(async () => {
     try {
-      let url = 'http://localhost:5000/api/inventory';
+      let url = `${API_URL}/api/inventory`;
       const params = new URLSearchParams();
 
       if (selectedMainCategory !== 'All') params.append('category', selectedMainCategory);
@@ -138,7 +140,7 @@ function App() {
 
   const fetchOrders = useCallback(async () => {
     try {
-      const response = await axios.get('http://localhost:5000/api/orders');
+      const response = await axios.get(`${API_URL}/api/orders`);
       setOrders(response.data);
     } catch (error) {
       console.error('Error fetching orders:', error);
@@ -147,7 +149,7 @@ function App() {
 
   const fetchPurchases = useCallback(async () => {
     try {
-      const response = await axios.get('http://localhost:5000/api/purchases');
+      const response = await axios.get(`${API_URL}/api/purchases`);
       setPurchases(response.data);
     } catch (error) {
       console.error('Error fetching purchases:', error);
@@ -156,7 +158,7 @@ function App() {
 
   const fetchIncidents = useCallback(async () => {
     try {
-      const response = await axios.get('http://localhost:5000/api/incidents');
+      const response = await axios.get(`${API_URL}/api/incidents`);
       setIncidents(response.data);
     } catch (error) {
       console.error('Error fetching incidents:', error);
@@ -165,7 +167,7 @@ function App() {
 
   const fetchUsers = useCallback(async () => {
     try {
-      const response = await axios.get('http://localhost:5000/api/users');
+      const response = await axios.get(`${API_URL}/api/users`);
       setSystemUsers(response.data);
     } catch (error) {
       console.error('Error fetching users:', error);
@@ -237,7 +239,7 @@ function App() {
   const handleLogin = async (e) => {
     e.preventDefault();
     try {
-      const response = await axios.post('http://localhost:5000/api/login', { username: loginUsername, password: loginPassword });
+      const response = await axios.post(`${API_URL}/api/login`, { username: loginUsername, password: loginPassword });
       if (response.data.message === 'Login successful') {
         const user = response.data.user;
         setIsLoggedIn(true);
@@ -262,7 +264,7 @@ function App() {
   const handleRegister = async (e) => {
     e.preventDefault();
     try {
-      await axios.post('http://localhost:5000/api/register', { username: loginUsername, password: loginPassword });
+      await axios.post(`${API_URL}/api/register`, { username: loginUsername, password: loginPassword });
       setSuccessMessage('Registration successful! You can now log in.');
       setIsRegistering(false);
       setLoginPassword('');
@@ -304,7 +306,7 @@ function App() {
     e.preventDefault();
     const formattedSize = productForm.size_value ? `${productForm.size_value} ${productForm.size_unit}` : '';
     try {
-      await axios.post('http://localhost:5000/api/inventory', {
+      await axios.post(`${API_URL}/api/inventory`, {
         name: productForm.name,
         category: productForm.category,
         item_code: productForm.item_code,
@@ -330,7 +332,7 @@ function App() {
       return;
     }
     try {
-      await axios.post('http://localhost:5000/api/incidents', {
+      await axios.post(`${API_URL}/api/incidents`, {
         title: incidentForm.product_name,
         description: incidentForm.description,
         reported_by: username || 'User'
@@ -366,7 +368,7 @@ function App() {
       return;
     }
     try {
-      await axios.post('http://localhost:5000/api/audit-reports', {
+      await axios.post(`${API_URL}/api/audit-reports`, {
         product_name: auditReportForm.product_name,
         anomaly_type: auditReportForm.anomaly_type,
         reference_id: auditReportForm.reference_id,
@@ -392,14 +394,14 @@ function App() {
       } else if (statusCode) {
         alert(`Failed to submit audit report (HTTP ${statusCode}). Make sure the backend server is running with /api/audit-reports.`);
       } else {
-        alert(`Failed to reach backend server (${error.message || 'Network Error'}). Make sure http://localhost:5000 is running with /api/audit-reports.`);
+        alert(`Failed to reach backend server (${error.message || 'Network Error'}). Make sure ${API_URL} is running with /api/audit-reports.`);
       }
     }
   };
 
   const handleUpdateIncidentStatus = async (incidentId, nextStatus) => {
     try {
-      await axios.put(`http://localhost:5000/api/incidents/${incidentId}/status`, { status: nextStatus });
+      await axios.put(`${API_URL}/api/incidents/${incidentId}/status`, { status: nextStatus });
       await fetchIncidents();
       notifyOtherTabs('incidents_updated');
     } catch (err) {
@@ -451,7 +453,7 @@ function App() {
     const initialStatus = isAuditInitiated ? 'Pending Admin Approval' : 'Pending Restock';
 
     try {
-      await axios.post('http://localhost:5000/api/orders', {
+      await axios.post(`${API_URL}/api/orders`, {
         appliance_id: selectedItem.id,
         appliance_name: selectedItem.name,
         quantity: qtyNum,
@@ -484,7 +486,7 @@ function App() {
 
     const actor = username || userRole;
     try {
-      const response = await axios.put(`http://localhost:5000/api/orders/${orderId}/status`, {
+      const response = await axios.put(`${API_URL}/api/orders/${orderId}/status`, {
         status: 'Pending Restock',
         approved_by: actor,
         username: actor
@@ -509,7 +511,7 @@ function App() {
 
     const actor = username || userRole;
     try {
-      const response = await axios.put(`http://localhost:5000/api/orders/${orderId}/status`, {
+      const response = await axios.put(`${API_URL}/api/orders/${orderId}/status`, {
         status: 'Declined by Admin',
         approved_by: actor,
         username: actor
@@ -549,7 +551,7 @@ function App() {
 
     setIsSubmittingSale(true);
     try {
-      await axios.post('http://localhost:5000/api/purchase', {
+      await axios.post(`${API_URL}/api/purchase`, {
         appliance_id: selectedItem.id,
         quantity: qtyNum,
         created_by: username || 'Staff'
@@ -584,7 +586,7 @@ function App() {
     );
 
     try {
-      const response = await axios.put(`http://localhost:5000/api/orders/${orderId}/status`, {
+      const response = await axios.put(`${API_URL}/api/orders/${orderId}/status`, {
         status: targetStatus,
         username: actor
       });
@@ -615,7 +617,7 @@ function App() {
     }
 
     try {
-      const response = await axios.put(`http://localhost:5000/api/orders/${orderId}/status`, {
+      const response = await axios.put(`${API_URL}/api/orders/${orderId}/status`, {
         status: 'Received by Admin',
         received_quantity: actualQty,
         username: username || userRole
@@ -637,7 +639,7 @@ function App() {
       const formattedSize = editSizeValue ? `${editSizeValue} ${editSizeUnit}` : '';
       const updatedPayload = { ...editFormData, size: formattedSize };
 
-      await axios.put(`http://localhost:5000/api/inventory/${selectedItem.id}`, updatedPayload);
+      await axios.put(`${API_URL}/api/inventory/${selectedItem.id}`, updatedPayload);
       setSelectedItem(null);
       await fetchAppliances();
       notifyOtherTabs('inventory_updated');
@@ -649,7 +651,7 @@ function App() {
 
   const handleDelete = async (id) => {
     if (window.confirm('Are you sure you want to delete this item?')) {
-      await axios.delete(`http://localhost:5000/api/inventory/${id}`);
+      await axios.delete(`${API_URL}/api/inventory/${id}`);
       setSelectedItem(null);
       await fetchAppliances();
       notifyOtherTabs('inventory_updated');
@@ -658,7 +660,7 @@ function App() {
 
   const handleUpdateUserRole = async (userId, newRole) => {
     try {
-      await axios.put(`http://localhost:5000/api/users/${userId}/role`, { role: newRole });
+      await axios.put(`${API_URL}/api/users/${userId}/role`, { role: newRole });
       await fetchUsers();
       notifyOtherTabs('users_updated');
       alert('User role updated successfully!');
@@ -670,7 +672,7 @@ function App() {
   const handleDeleteUser = async (userId) => {
     if (window.confirm('Are you sure you want to delete this user?')) {
       try {
-        await axios.delete(`http://localhost:5000/api/users/${userId}`);
+        await axios.delete(`${API_URL}/api/users/${userId}`);
         await fetchUsers();
         notifyOtherTabs('users_updated');
         alert('User deleted successfully!');
