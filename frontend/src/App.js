@@ -169,22 +169,35 @@ function App() {
     try {
       const response = await axios.get(`${API_URL}/api/users`);
       setSystemUsers(response.data);
+
+      // Apply a role change made by the Admin without needing to log in again.
+      const me = response.data.find((u) => u.username === username);
+      if (me && me.role !== userRole) {
+        setUserRole(me.role);
+        sessionStorage.setItem('emerald_user_role', me.role);
+        setActiveTab('home');
+        setNotiFilter('all');
+        setSelectedItem(null);
+        setShowAddModal(false);
+        setShowIncidentModal(false);
+        setShowAuditReportModal(false);
+        setShowRestockConfirmModal(false);
+        setShowSaleConfirmModal(false);
+      }
     } catch (error) {
       console.error('Error fetching users:', error);
     }
-  }, []);
+  }, [username, userRole]);
 
   const refreshAllData = useCallback(async () => {
     await Promise.all([
       fetchAppliances(),
       fetchOrders(),
       fetchPurchases(),
-      fetchIncidents()
+      fetchIncidents(),
+      fetchUsers()
     ]);
-    if (userRole === 'admin' || userRole === 'audit') {
-      await fetchUsers();
-    }
-  }, [userRole, fetchAppliances, fetchOrders, fetchPurchases, fetchIncidents, fetchUsers]);
+  }, [fetchAppliances, fetchOrders, fetchPurchases, fetchIncidents, fetchUsers]);
 
   const notifyOtherTabs = (eventType) => {
     if (syncChannelRef.current) {
@@ -634,6 +647,21 @@ function App() {
     }
   };
 
+  const handleResolveDiscrepancy = async (orderId) => {
+    try {
+      await axios.put(`${API_URL}/api/orders/${orderId}/discrepancy`, {
+        note: 'Resolved',
+        username: username || userRole
+      });
+      await fetchOrders();
+      notifyOtherTabs('orders_updated');
+    } catch (error) {
+      console.error('Resolve discrepancy error:', error);
+      alert(error.response?.data?.error || 'Failed to resolve discrepancy.');
+      fetchOrders();
+    }
+  };
+
   const handleAdminSaveEdit = async () => {
     try {
       const formattedSize = editSizeValue ? `${editSizeValue} ${editSizeUnit}` : '';
@@ -855,12 +883,14 @@ function App() {
                 <span> Home</span>
               </button>
 
-              <button
-                onClick={() => navigateToTab('dashboard')}
-                className={`nav-link ${activeTab === 'dashboard' ? 'active' : ''}`}
-              >
-                <span> Dashboard</span>
-              </button>
+              {userRole !== 'guest' && (
+                <button
+                  onClick={() => navigateToTab('dashboard')}
+                  className={`nav-link ${activeTab === 'dashboard' ? 'active' : ''}`}
+                >
+                  <span> Dashboard</span>
+                </button>
+              )}
 
               {(userRole === 'admin' || userRole === 'warehouse' || userRole === 'audit') && (
                 <button
@@ -1029,7 +1059,7 @@ function App() {
           </div>
         )}
 
-        {activeTab === 'dashboard' && (
+        {activeTab === 'dashboard' && userRole !== 'guest' && (
           <div className="tab-content">
             <div className="dashboard-overview-card">
               <h3>Dashboard Overview</h3>
@@ -1113,7 +1143,10 @@ function App() {
                           <td className="table-muted">#{u.id}</td>
                           <td className="table-bold">{u.username}</td>
                           <td>
-                            <span className={`role-badge role-${u.role}`}>
+                            <span
+                              className={`role-badge role-${u.role}`}
+                              style={u.role === 'guest' ? { background: '#6b7280' } : undefined}
+                            >
                               {u.role}
                             </span>
                           </td>
@@ -1126,6 +1159,7 @@ function App() {
                               >
                                 <option value="admin">Admin</option>
                                 <option value="warehouse">Warehouse</option>
+                                <option value="guest">Guest</option>
                                 <option value="staff">Staff</option>
                                 <option value="audit">Audit</option>
                               </select>
@@ -1329,6 +1363,7 @@ function App() {
 
                             const receivedNum = order.received_quantity ?? order.quantity;
                             const hasDiscrepancy = isCompleted && Number(receivedNum) !== Number(order.quantity);
+                            const isDiscrepancyResolved = hasDiscrepancy && Boolean(order.discrepancy_resolved_at);
 
                             const currentRole = (userRole || '').toLowerCase();
 
@@ -1341,9 +1376,29 @@ function App() {
                                 <td>
                                   <div className="table-bold">{order.appliance_name}</div>
                                   <div className="text-sm table-muted">Ordered: {order.quantity} | Received: {isCompleted ? receivedNum : '—'}</div>
-                                  {hasDiscrepancy && (
+                                  {hasDiscrepancy && !isDiscrepancyResolved && (
                                     <div className="text-sm metric-amber" style={{ fontWeight: 600 }}>
                                       ⚠️ Discrepancy: {Number(receivedNum) - Number(order.quantity)} unit(s)
+                                      {['admin', 'audit'].includes((userRole || '').toLowerCase()) && (
+                                        <div style={{ marginTop: '6px' }}>
+                                          <button
+                                            type="button"
+                                            onClick={() => handleResolveDiscrepancy(order.id)}
+                                            className="btn-wf-emerald"
+                                          >
+                                            Resolve
+                                          </button>
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                  {isDiscrepancyResolved && (
+                                    <div
+                                      className="text-sm wf-label-emerald"
+                                      style={{ fontWeight: 600, marginTop: '4px' }}
+                                      title={`Resolved by ${order.discrepancy_resolved_by} on ${new Date(order.discrepancy_resolved_at).toLocaleString()}`}
+                                    >
+                                      ✅ Resolved
                                     </div>
                                   )}
                                 </td>
@@ -1443,7 +1498,15 @@ function App() {
                                       {isDeclined && <span className="wf-label-amber">❌ Declined by Admin</span>}
                                       {isPending && <span className="wf-label-emerald">📤 Approved — Sent to Warehouse</span>}
                                       {isReceivedByWarehouse && <span className="wf-label-emerald">📦 Processing by WH</span>}
-                                      {isShipping && <span className="wf-label-emerald">🚚 In Transit to Admin</span>}
+                                      {isShipping && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => handleAdminReceiveShipping(e, order.id, order.quantity)}
+                                          className="btn-wf-emerald"
+                                        >
+                                          Receive Shipping
+                                        </button>
+                                      )}
                                       {isCompleted && <span className="wf-label-emerald">✅ Stock Delivered</span>}
                                       <button
                                         type="button"

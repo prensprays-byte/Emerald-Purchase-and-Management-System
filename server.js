@@ -37,6 +37,17 @@ db.getConnection((err, connection) => {
   connection.release();
 });
 
+// Adds the columns used for resolving discrepancies, if the orders table doesn't have them yet.
+[
+  'discrepancy_note VARCHAR(255) DEFAULT NULL',
+  'discrepancy_resolved_by VARCHAR(100) DEFAULT NULL',
+  'discrepancy_resolved_at TIMESTAMP NULL DEFAULT NULL',
+].forEach((column) => {
+  db.query(`ALTER TABLE orders ADD COLUMN ${column}`, (err) => {
+    if (err && err.code !== 'ER_DUP_FIELDNAME') console.error('Error updating orders table:', err);
+  });
+});
+
 const isLowStockQuantity = (qty) => Number(qty || 0) <= 50;
 
 const isPendingAdminStatus = (st) => {
@@ -131,13 +142,13 @@ app.post('/api/login', (req, res) => {
 
 app.post('/api/register', (req, res) => {
   const { username, password } = req.body;
-  const defaultRole = 'staff';
+  const defaultRole = 'guest';
   db.query('INSERT INTO users (username, password, role) VALUES (?, ?, ?)', [username, password, defaultRole], (err) => {
     if (err) {
       if (err.code === 'ER_DUP_ENTRY') return res.status(400).json({ error: 'Username already exists' });
       return res.status(500).json({ error: 'Database server error' });
     }
-    res.status(201).json({ message: 'User registered successfully as staff' });
+    res.status(201).json({ message: 'User registered successfully as guest' });
   });
 });
 
@@ -294,6 +305,11 @@ app.put('/api/orders/:id/status', (req, res) => {
       });
     }
 
+    // Admin and Audit can both receive an order, so make sure its stock is only added once.
+    if (currentStatus === 'Received by Admin') {
+      return res.status(400).json({ error: 'This order has already been received.' });
+    }
+
     if (isDeclinedOrderStatus(currentStatus)) {
       return res.status(400).json({
         error: 'This restock request was declined by Admin.'
@@ -345,6 +361,31 @@ app.put('/api/orders/:id/status', (req, res) => {
       }
       res.json({ message: 'Order status updated successfully' });
     });
+  });
+});
+
+app.put('/api/orders/:id/discrepancy', (req, res) => {
+  const { id } = req.params;
+  const { note, username } = req.body;
+  const cleanNote = String(note || '').trim();
+
+  if (!cleanNote) return res.status(400).json({ error: 'Please enter how the discrepancy was resolved.' });
+  if (cleanNote.length > 255) return res.status(400).json({ error: 'Please keep the note to 255 characters or less.' });
+
+  // The ordered and received quantities are kept as they are, so the history stays accurate.
+  const query = `
+    UPDATE orders
+    SET discrepancy_note = ?, discrepancy_resolved_by = ?, discrepancy_resolved_at = NOW()
+    WHERE id = ? AND status = 'Received by Admin' AND received_quantity <> quantity
+      AND discrepancy_resolved_at IS NULL
+  `;
+
+  db.query(query, [cleanNote, username || 'Admin', id], (err, result) => {
+    if (err) return res.status(500).json({ error: err.message });
+    if (result.affectedRows === 0) {
+      return res.status(400).json({ error: 'There is no unresolved discrepancy for this order.' });
+    }
+    res.json({ message: 'Discrepancy resolved' });
   });
 });
 
