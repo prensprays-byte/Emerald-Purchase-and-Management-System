@@ -12,13 +12,16 @@ app.get('/', (req, res) => {
   res.send('Emerald System API is running successfully!');
 });
 
+// A database on your own computer (like XAMPP) doesn't use SSL; online ones like Aiven do.
+const isLocalDatabase = ['localhost', '127.0.0.1', '::1'].includes(process.env.DB_HOST || 'localhost');
+
 const db = mysql.createPool({
   host: process.env.DB_HOST,
   port: process.env.DB_PORT,
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
   database: process.env.DB_NAME,
-  ssl: {
+  ssl: isLocalDatabase ? undefined : {
     rejectUnauthorized: false,
   },
   waitForConnections: true,
