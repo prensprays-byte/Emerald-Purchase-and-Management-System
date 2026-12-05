@@ -12,6 +12,11 @@ function App() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
 
   const [notiFilter, setNotiFilter] = useState('all');
+  const [showAllOrders, setShowAllOrders] = useState(false);
+  const [expandedOrders, setExpandedOrders] = useState({});
+  const ORDERS_PREVIEW_COUNT = 5;
+  const toggleOrderDetails = (id) =>
+    setExpandedOrders((prev) => ({ ...prev, [id]: !prev[id] }));
 
   const [isRegistering, setIsRegistering] = useState(false);
   const [loginUsername, setLoginUsername] = useState('');
@@ -49,7 +54,6 @@ function App() {
   const categoriesList = ['Furniture', 'Storage and Organizer', 'Appliance'];
   const anomalyTypesList = [
     'Restock Quantity Discrepancy',
-    'Shipping / Audit Trail Anomaly',
     'Stock vs. Record Mismatch',
     'Damaged / Missing Units'
   ];
@@ -362,14 +366,17 @@ function App() {
   };
 
   const openAuditReportModal = (prefillOrder = null) => {
-    const defaultProduct = prefillOrder?.appliance_name || (appliances[0]?.name || '');
+    const orderProduct = (prefillOrder?.appliance_name || '').trim();
+    const matched = appliances.find(
+      (a) => (a.name || '').trim().toLowerCase() === orderProduct.toLowerCase()
+    );
+    // Use the exact catalog name when found; otherwise keep the order's own product name
+    const defaultProduct = matched ? matched.name : orderProduct;
     setAuditReportForm({
       anomaly_type: 'Restock Quantity Discrepancy',
       product_name: defaultProduct,
       reference_id: prefillOrder ? `Order #${prefillOrder.id}` : '',
-      description: prefillOrder
-        ? `Ordered: ${prefillOrder.quantity}, Received: ${prefillOrder.received_quantity ?? '—'}. `
-        : ''
+      description: ''
     });
     setShowAuditReportModal(true);
   };
@@ -1079,7 +1086,7 @@ function App() {
                       <p className="metric-value">{purchases.length}</p>
                     </div>
                     <div className="service-card">
-                      <h4>⚠️ Open Incidents</h4>
+                      <h4>⚠️ Incidents Reports</h4>
                       <p className="metric-value metric-crimson">{openIncidents.length}</p>
                     </div>
                   </>
@@ -1341,16 +1348,16 @@ function App() {
                       <table>
                         <thead>
                           <tr>
-                            <th>ID & Date</th>
+                            <th>ID, Date & Time</th>
                             <th>Item & Qty</th>
                             <th>Total Price</th>
-                            <th>Audit Trail</th>
                             <th>Shipping Process</th>
                             <th>Status</th>
+                            <th>Details</th>
                           </tr>
                         </thead>
                         <tbody>
-                          {visibleOrders.map((order) => {
+                          {(showAllOrders ? visibleOrders : visibleOrders.slice(0, ORDERS_PREVIEW_COUNT)).map((order) => {
                             const rawStatus = order.status ? order.status.trim() : 'Pending Restock';
                             const statusLower = rawStatus.toLowerCase();
 
@@ -1367,11 +1374,15 @@ function App() {
 
                             const currentRole = (userRole || '').toLowerCase();
 
+                            const isExpanded = Boolean(expandedOrders[order.id]);
+
                             return (
-                              <tr key={order.id}>
+                              <React.Fragment key={order.id}>
+                              <tr>
                                 <td>
                                   <span className="table-muted">#{order.id}</span>
-                                  <div className="table-muted text-sm">{order.created_at ? new Date(order.created_at).toLocaleString() : 'N/A'}</div>
+                                  <div className="table-muted text-sm">{order.created_at ? new Date(order.created_at).toLocaleDateString() : 'N/A'}</div>
+                                  <div className="table-muted text-sm">{order.created_at ? new Date(order.created_at).toLocaleTimeString() : ''}</div>
                                 </td>
                                 <td>
                                   <div className="table-bold">{order.appliance_name}</div>
@@ -1403,14 +1414,6 @@ function App() {
                                   )}
                                 </td>
                                 <td className="table-emerald">₱{Number(order.total_price).toFixed(2)}</td>
-                                <td>
-                                  <div className="text-sm" style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                                    <span><strong>Requested By:</strong> {order.created_by || 'Admin'}</span>
-                                    <span><strong>Received by WH:</strong> {order.received_by_wh || 'Pending'}</span>
-                                    <span><strong>Shipped By:</strong> {order.shipped_by || 'Pending'}</span>
-                                    <span><strong>Received By:</strong> {order.received_by_admin_user || 'Pending'}</span>
-                                  </div>
-                                </td>
                                 <td>
                                   <div className="progress-steps-container">
                                     <div className={`p-step ${isPending || isReceivedByWarehouse || isShipping || isCompleted ? 'completed' : ''}`} title="Approved & Sent to WH">1</div>
@@ -1519,11 +1522,50 @@ function App() {
                                     </div>
                                   )}
                                 </td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleOrderDetails(order.id)}
+                                    className="btn-cancel"
+                                    style={{ padding: '4px 10px', fontSize: '0.78rem', whiteSpace: 'nowrap' }}
+                                  >
+                                    {isExpanded ? 'View less ▲' : 'View more ▼'}
+                                  </button>
+                                </td>
                               </tr>
+                              {isExpanded && (
+                                <tr>
+                                  <td colSpan={6}>
+                                    <div
+                                      className="text-sm"
+                                      style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 24px', padding: '6px 4px 10px' }}
+                                    >
+                                      <span><strong>Requested By:</strong> {order.created_by || 'Admin'}</span>
+                                      <span><strong>Received by WH:</strong> {order.received_by_wh || 'Pending'}</span>
+                                      <span><strong>Shipped By:</strong> {order.shipped_by || 'Pending'}</span>
+                                      <span><strong>Received By:</strong> {order.received_by_admin_user || 'Pending'}</span>
+                                    </div>
+                                  </td>
+                                </tr>
+                              )}
+                              </React.Fragment>
                             );
                           })}
                         </tbody>
                       </table>
+                      {visibleOrders.length > ORDERS_PREVIEW_COUNT && (
+                        <div style={{ textAlign: 'center', marginTop: '14px' }}>
+                          <button
+                            type="button"
+                            onClick={() => setShowAllOrders((v) => !v)}
+                            className="btn-wf-emerald"
+                          >
+                            {showAllOrders
+                              ? 'Show less'
+                              : 'View more'}
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <p className="no-notifications">No active restock requests.</p>
@@ -1585,6 +1627,10 @@ function App() {
                     required
                   >
                     <option value="">-- Select Product --</option>
+                    {auditReportForm.product_name &&
+                      !appliances.some((item) => item.name === auditReportForm.product_name) && (
+                        <option value={auditReportForm.product_name}>{auditReportForm.product_name}</option>
+                      )}
                     {appliances.map((item) => (
                       <option key={item.id} value={item.name}>
                         {item.name} {item.brand ? `(${item.brand})` : ''}
@@ -1592,7 +1638,7 @@ function App() {
                     ))}
                   </select>
 
-                  <label>Order / Record Reference (Optional)</label>
+                  <label>Order / Record Reference</label>
                   <input
                     type="text"
                     placeholder="e.g. Order #12"
@@ -1603,7 +1649,7 @@ function App() {
                   <label>Audit Findings & Details</label>
                   <textarea
                     rows="4"
-                    placeholder="Describe the restock mismatch, missing units, or audit trail anomaly..."
+                    placeholder=""
                     value={auditReportForm.description}
                     onChange={(e) => setAuditReportForm({ ...auditReportForm, description: e.target.value })}
                     required
